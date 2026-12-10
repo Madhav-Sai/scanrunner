@@ -1,3 +1,34 @@
+# scanrunner v1.8.0
+
+## New: port discovery engines
+
+A fast port scanner finds each target's open TCP ports first, then Nmap scans
+only those ports with your own Nmap arguments. Reports, resume, tabs,
+inventory and reconciliation work exactly as with plain Nmap.
+
+```bash
+scanrunner -f targets.txt --rustscan -sV -sC
+scanrunner -i 10.0.0.0/24 --naabu -sV -p 1-10000
+sudo scanrunner -f targets.txt --masscan -sV
+scanrunner -f targets.txt --rustscan --discovery-args "-b 1000 -t 3000" -sV
+scanrunner --rustscan -h
+```
+
+- `--rustscan`, `--naabu`, `--masscan` (needs root) pick the engine; `--nmap`
+  selects plain Nmap explicitly (still the default)
+- Without `-p` the engine checks all 65535 TCP ports; with `-p` it checks those
+- Nmap gets `-Pn -p <open ports>`; on a CIDR or range it scans only the hosts
+  that had open ports. `--exclude` / `--exclude-file` apply to the engine too
+- A target with no open ports still gets a real report (an Nmap `-sn` host check)
+- `--discovery-args "ARGS"` passes options to the engine and replaces
+  scanrunner's defaults for those options
+- An engine usage error stops the run like a fatal Nmap error; other engine
+  failures are failed scans that `--retries` retries
+- Each engine run's command and raw output is saved in `OUTPUT/discovery/`
+- `--top-ports`, `-F`, `-sn` and UDP/SCTP scans can't be combined with an engine
+
+Tested with stand-in engine executables; not yet run against the real tools on Kali.
+
 # scanrunner v1.7.3
 
 ## Changes
