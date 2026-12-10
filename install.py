@@ -32,6 +32,7 @@ OPTIONS = [
     "--metadata-csv", "--html-report", "--list-templates", "--help-all",
     "--nmap", "--reports", "--tabs", "--no-auto-tabs", "--status", "--diff",
     "--pingme", "--pingme-only", "--pingme-path", "--pingme-args",
+    "--rustscan", "--naabu", "--masscan", "--discovery-args",
     "-v", "--version",
 ]
 
@@ -197,7 +198,9 @@ _scanrunner() {{
     '--yes[non-interactive mode]' '--resume[skip completed scans]' \\
     '--skip-ping[skip wrapper ping]' '--no-color[disable colors]' \\
     '--html-report[create HTML report]' '--list-templates[list templates]' \\
-    '--help-all[show complete help]' '--nmap[Nmap help]' '--reports[reporting help]' \\
+    '--help-all[show complete help]' '--nmap[Nmap only (default)]' '--reports[reporting help]' \\
+    '--rustscan[RustScan finds ports, then Nmap]' '--naabu[naabu finds ports, then Nmap]' \\
+    '--masscan[masscan finds ports, then Nmap]' '--discovery-args[extra engine options]:args:' \\
     '--tabs[split across N terminal tabs]:tabs:' '--no-auto-tabs[never offer tabs]' \\
     '--status[summarise an output folder]:directory:_directories' \\
     '--diff[compare two output folders]:old directory:_directories' \\

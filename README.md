@@ -261,6 +261,7 @@ Open the nested help page for the workflow you need:
 
 ```bash
 scanrunner --nmap -h
+scanrunner --rustscan -h
 scanrunner --template -h
 scanrunner -nxc -h
 scanrunner --split -h
@@ -359,6 +360,59 @@ scanrunner or in your home folder.
 `--pingme-args` takes any PingMe option except ones that never finish or switch
 PingMe to another job (`--watch`, `--serve`, `--wol`, `--discover6`, `--sub`,
 `--reverse`, `--ping-tool ask`). PingMe's history is kept in `results/pingme/data`.
+
+---
+
+## Port Discovery Engines (RustScan, naabu, masscan)
+
+A full `-p-` Nmap scan is slow because Nmap probes every port carefully. A
+port discovery engine finds each target's open TCP ports first, in seconds,
+and Nmap then scans **only those ports** with your own Nmap arguments. Reports,
+resume, tabs, inventory and reconciliation work exactly as with plain Nmap.
+
+```bash
+# RustScan checks all 65535 TCP ports, Nmap runs -sV -sC on the open ones
+python3 scanrunner.py -f targets.txt --rustscan -sV -sC
+
+# Limit the ports the engine checks with -p
+python3 scanrunner.py -i 10.0.0.0/24 --naabu -sV -p 1-10000
+
+# masscan sends raw packets, so it needs root
+sudo python3 scanrunner.py -f targets.txt --masscan -sV
+
+# Tune the engine (anything here replaces scanrunner's defaults)
+python3 scanrunner.py -f targets.txt --rustscan --discovery-args "-b 1000 -t 3000" -sV
+
+# Plain Nmap, as before (the default; --nmap just says so explicitly)
+python3 scanrunner.py -f targets.txt --nmap -sV
+```
+
+| Option | Engine | Install (Kali) |
+|---|---|---|
+| `--nmap` | none, Nmap only (default) | `sudo apt install nmap` |
+| `--rustscan` | [RustScan](https://github.com/RustScan/RustScan) | `sudo apt install rustscan` |
+| `--naabu` | [naabu](https://github.com/projectdiscovery/naabu) | `sudo apt install naabu` |
+| `--masscan` | [masscan](https://github.com/robertdavidgraham/masscan), needs root | `sudo apt install masscan` |
+
+How it works:
+
+- Without `-p` the engine checks all 65535 TCP ports; with `-p` it checks those.
+- Nmap gets `-Pn` (the engine proved the host is up) and `-p <open ports>`.
+- On a CIDR or range, Nmap scans only the hosts that had open ports.
+  `--exclude` / `--exclude-file` are honoured by the engine too.
+- No open ports found: Nmap still runs a host-discovery-only scan (`-sn`), so
+  the target gets a real report: up with no open ports, or down.
+- Each engine run's command and raw output is saved in `results/discovery/`.
+- An engine usage error (for example a bad `--discovery-args`) stops the run,
+  like a fatal Nmap error; other engine failures count as a failed scan and
+  are retried with `--retries`.
+- `--top-ports`, `-F`, `-sn`, and UDP/SCTP scans can't be combined with an
+  engine, which only finds TCP ports.
+
+Defaults scanrunner adds: RustScan `-g --no-config -b 2500 -t 1500 --tries 2 -u 5000`,
+naabu `-silent`, masscan `--rate 1000 --wait 3`. Engines are fast because they
+send many probes at once; on slow, filtered or VPN links they can miss ports,
+so lower the batch size / rate there.
 
 ---
 
@@ -869,6 +923,7 @@ Run nmap with -Pn anyway? [y/n]:
 ```text
 • Requires a local Nmap installation
 • NetExec functionality requires NetExec to be installed
+• --rustscan / --naabu / --masscan need that tool installed and find TCP ports only
 • Interactive keyboard controls are unavailable during parallel scans
 • Nmap's -f (fragmentation) cannot be passed, since -f is the target file
 • Scope checks understand IPs, CIDRs, last-octet ranges (10.0.0.5-20) and

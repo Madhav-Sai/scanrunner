@@ -91,6 +91,7 @@ Start here:
   scanrunner -i 10.10.10.10 --template quick  Run an Nmap template
   scanrunner -f targets.txt -A -p-            Any Nmap flags work (-A, -sC, --script ...)
   scanrunner -i 10.0.0.0/24 --pingme -sV      PingMe sweep first, scan only live hosts
+  scanrunner -f targets.txt --rustscan -sV    RustScan finds open ports, Nmap scans them
   scanrunner -f targets.txt -nxc smb           Run NetExec SMB mode
   scanrunner -f targets.txt --split 3          Split a target file
 
@@ -103,6 +104,7 @@ Focused help:
   scanrunner --template -h   Nmap templates
   scanrunner -nxc -h         NetExec mode, queries, and examples
   scanrunner --pingme -h     PingMe host discovery
+  scanrunner --rustscan -h   Port discovery engines (RustScan, naabu, masscan)
   scanrunner --split -h      Target splitting
   scanrunner --reports -h    Output and reporting
 
@@ -478,6 +480,47 @@ Results:
   not-pingip.txt          Targets with no PingMe response (shown as Down/NoPing)
   Hosts whose probe errored are scanned anyway — unknown is not down.
 """,
+    "discovery": """Port discovery engines help
+
+A fast port scanner finds each target's open TCP ports first, then Nmap scans
+only those ports with your Nmap arguments (-sV, -sC, --script ...). Reports,
+resume, tabs, inventory and reconciliation work exactly as with plain Nmap.
+
+Usage:
+  scanrunner -f targets.txt --rustscan -sV -sC     RustScan, then Nmap
+  scanrunner -i 10.0.0.0/24 --naabu -sV            naabu, then Nmap
+  sudo scanrunner -f targets.txt --masscan -sV     masscan (needs root), then Nmap
+  scanrunner -f targets.txt --nmap -sV             Nmap only (the default)
+
+Options:
+  --nmap                 Nmap only; no discovery engine (the default)
+  --rustscan             RustScan finds open ports, then Nmap
+  --naabu                naabu finds open ports, then Nmap
+  --masscan              masscan finds open ports, then Nmap (needs root)
+  --discovery-args "ARGS"  Extra options for the engine, e.g. "-b 1000 -t 3000"
+
+Ports:
+  Without -p the engine checks all 65535 TCP ports. With -p it checks those
+  (e.g. -p 1-10000). Nmap then gets -Pn and only the open ports it found. On a
+  network target (CIDR or range) Nmap scans only the hosts that had open
+  ports; --exclude/--exclude-file are honoured by the engine too.
+  --top-ports, -F, -sn and UDP/SCTP scans can't be combined with an engine.
+
+No open ports found:
+  Nmap still runs a host-discovery-only scan (-sn) so the target gets a real
+  report: up with no open ports (completed), or down (Down/NoPing).
+
+Defaults scanrunner adds (anything in --discovery-args replaces them):
+  rustscan   -g --no-config -b 2500 -t 1500 --tries 2 -u 5000
+  naabu      -silent
+  masscan    --rate 1000 --wait 3
+
+Results:
+  OUTPUT/discovery/       Each engine run's command and raw output
+  An engine usage error (exit status 2) stops the run, like a fatal Nmap error.
+  Engines are fast because they send many probes at once: on slow, filtered or
+  VPN links they can miss ports. Lower the rate/batch size there.
+""",
     "nxc": """NetExec (NXC) help
 
 Usage:
@@ -722,7 +765,7 @@ def print_option_help(option):
 
 
 def print_all_option_help():
-    for topic in ("split", "templates", "nxc", "nmap", "reports"):
+    for topic in ("split", "templates", "nxc", "nmap", "discovery", "reports"):
         print_topic_help(topic)
         print()
     for option in sorted(OPTION_HELP):
@@ -742,6 +785,7 @@ def completion_script(shell):
         "--metadata-csv", "--html-report", "--list-templates", "--help-all",
         "--nmap", "--reports", "--nxc-native-help", "--completion",
         "--status", "--diff", "--pingme", "--pingme-only", "--pingme-path", "--pingme-args",
+        "--rustscan", "--naabu", "--masscan", "--discovery-args",
     ]
     profiles = " ".join(sorted(SCAN_PROFILES))
     protocols = "smb rdp ldap winrm ssh ftp mssql wmi vnc nfs"
@@ -824,7 +868,8 @@ def handle_topic_help():
         "nxc": "nxc", "netexec": "nxc", "template": "templates",
         "templates": "templates", "profile": "templates", "preset": "templates",
         "split": "split", "nmap": "nmap", "reports": "reports", "automation": "reports",
-        "pingme": "pingme",
+        "pingme": "pingme", "discovery": "discovery", "rustscan": "discovery",
+        "naabu": "discovery", "masscan": "discovery", "engines": "discovery",
     }
     topic = None
 
@@ -840,6 +885,8 @@ def handle_topic_help():
             "--profile": "templates", "--template": "templates", "--preset": "templates",
             "--nmap": "nmap", "--reports": "reports",
             "--pingme": "pingme", "--pingme-only": "pingme",
+            "--rustscan": "discovery", "--naabu": "discovery", "--masscan": "discovery",
+            "--discovery-args": "discovery",
         }
         topic = option_topics.get(arguments[0])
         option = OPTION_ALIASES.get(arguments[0])
@@ -893,8 +940,8 @@ def preprocess_argv(argv):
         token = argv[index]
         # argparse rejects a value that looks like an option ("--fast"), so
         # bind the PingMe options string to its flag explicitly.
-        if token == "--pingme-args" and index + 1 < len(argv):
-            result.append("--pingme-args=" + argv[index + 1])
+        if token in ("--pingme-args", "--discovery-args") and index + 1 < len(argv):
+            result.append(token + "=" + argv[index + 1])
             index += 2
             continue
         # Python 3.10 argparse still abbreviates single-dash long options even
@@ -976,6 +1023,16 @@ def parse_args():
                             help="Exclude target or CIDR (repeatable)")
     nmap_group.add_argument("--exclude-file", metavar="FILE",
                             help="File containing Nmap exclusions")
+
+    engine_group = parser.add_argument_group("Port discovery engine (choose one)")
+    engines = engine_group.add_mutually_exclusive_group()
+    engines.add_argument("--nmap", dest="engine", action="store_const", const="nmap",
+                         help="Nmap only (the default)")
+    for name in DISCOVERY_ENGINES:
+        engines.add_argument(f"--{name}", dest="engine", action="store_const", const=name,
+                             help=f"{name} finds open TCP ports first; Nmap scans only those")
+    engine_group.add_argument("--discovery-args", metavar="\"ARGS\"", default="",
+                              help="Extra options for the discovery tool, e.g. \"-b 1000\"")
 
     nxc_group = parser.add_argument_group("NetExec (NXC) mode")
     nxc_group.add_argument("-nxc", "--nxc", metavar="PROTOCOL",
@@ -1110,6 +1167,8 @@ def parse_args():
             unsupported_nxc_options.append("--metadata-csv")
         if args.html_report:
             unsupported_nxc_options.append("--html-report")
+        if args.engine and args.engine != "nmap":
+            unsupported_nxc_options.append(f"--{args.engine}")
         if unsupported_nxc_options:
             parser.error("NXC mode does not support: " + ", ".join(unsupported_nxc_options))
     if args.profile:
@@ -1120,6 +1179,31 @@ def parse_args():
         nmap_extra.extend(["--excludefile", args.exclude_file])
     args.nmap_extra = nmap_extra   # list of strings, used directly in _build_nmap_command
     args.nmap_args  = " ".join(nmap_extra)   # human-readable display only
+    try:
+        args.discovery_extra = [token[1:-1] if len(token) > 1 and token[0] == token[-1] and token[0] in "\"'"
+                                else token
+                                for token in shlex.split(args.discovery_args, posix=os.name != "nt")]
+    except ValueError as error:
+        parser.error(f"--discovery-args: {error}")
+    if args.discovery_extra and args.engine in (None, "nmap"):
+        parser.error("--discovery-args needs --rustscan, --naabu or --masscan")
+    if args.engine in DISCOVERY_ENGINES:
+        engine = f"--{args.engine}"
+        conflicts = discovery_conflicts(nmap_extra)
+        if conflicts:
+            parser.error(f"{engine} finds open TCP ports itself, so it can't be combined with "
+                         + ", ".join(conflicts) + ". Give the ports to check with -p "
+                         "(default: all 65535), or run without " + engine)
+        port_spec, _ = split_port_option(nmap_extra)
+        if port_spec:
+            try:
+                ranges = parse_port_ranges(port_spec)
+            except ValueError as error:
+                parser.error(f"-p {port_spec}: {error}")
+            if args.engine == "rustscan" and len(ranges) > 1 and \
+                    sum(high - low + 1 for low, high in ranges) > RUSTSCAN_MAX_PORT_LIST:
+                parser.error(f"-p {port_spec}: RustScan needs one range (e.g. -p 1-65535) or a "
+                             f"list of at most {RUSTSCAN_MAX_PORT_LIST} ports")
     if args.output is None:
         args.output = "." if args.nxc else "results"
     return args
@@ -1744,6 +1828,399 @@ def pingme_sweep(args, targets, output_dir):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+#  PORT DISCOVERY ENGINES  (--rustscan / --naabu / --masscan)
+#
+#  A fast port scanner finds the open TCP ports of each target first; Nmap then
+#  scans only those ports, with the user's own Nmap arguments (-sV, -sC, ...),
+#  and writes the usual per-target reports. Everything after that — resume,
+#  tabs, inventory, reconciliation — is unchanged. To add another tool, add an
+#  entry to DISCOVERY_ENGINES plus its _<name>_command/_parse_<name> pair.
+#
+#  Without -p the engine checks all 65535 TCP ports; with -p it checks those.
+#  The raw output of every discovery run is kept in OUTPUT/discovery/.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+ALL_TCP_PORTS = [(1, 65535)]
+DISCOVERY_MAX_HOSTS = 65536            # largest network expanded into a host list
+RUSTSCAN_MAX_PORT_LIST = 10000         # RustScan -p takes a list; ranges need -r
+
+
+def _rustscan_command(binary, target_arg, ranges, extra, out_file):
+    command = [binary, "-a", target_arg, "-g"]
+    if len(ranges) == 1:
+        command += ["-r", f"{ranges[0][0]}-{ranges[0][1]}"]
+    else:
+        command += ["-p", ",".join(str(port) for low, high in ranges
+                                   for port in range(low, high + 1))]
+    return command
+
+
+def _parse_rustscan(text):
+    found = {}
+    for line in text.splitlines():
+        match = re.match(r"^\s*(\S+)\s+->\s+\[([\d,\s]*)\]", line)
+        if match:
+            ports = {int(port) for port in match.group(2).split(",") if port.strip()}
+            found.setdefault(match.group(1), set()).update(ports)
+    return found
+
+
+def _naabu_command(binary, target_arg, ranges, extra, out_file):
+    target_option = "-list" if os.path.isfile(target_arg) else "-host"
+    return [binary, target_option, target_arg, "-p", _port_spec(ranges), "-silent"]
+
+
+def _parse_naabu(text):
+    found = {}
+    for line in text.splitlines():
+        match = re.match(r"^\s*\[?([^\s\]]+?)\]?:(\d+)\s*$", line)
+        if match:
+            found.setdefault(match.group(1), set()).add(int(match.group(2)))
+    return found
+
+
+def _masscan_command(binary, target_arg, ranges, extra, out_file):
+    target_option = ["-iL", target_arg] if os.path.isfile(target_arg) else [target_arg]
+    return [binary, *target_option, "-p", _port_spec(ranges), "-oL", out_file]
+
+
+def _parse_masscan(text):
+    found = {}
+    for line in text.splitlines():
+        parts = line.split()
+        # "open tcp 80 10.0.0.1 1700000000"
+        if len(parts) >= 4 and parts[0] == "open" and parts[1] == "tcp" and parts[2].isdigit():
+            found.setdefault(parts[3], set()).add(int(parts[2]))
+    return found
+
+
+# name: binary, command builder, parser, whether results come from a file
+# (otherwise stdout), default options as {(aliases...): value}, whether it
+# needs root, whether it accepts hostnames, and an install hint.
+DISCOVERY_ENGINES = {
+    "rustscan": {
+        "binary": "rustscan", "command": _rustscan_command, "parse": _parse_rustscan,
+        "output_file": False,
+        "defaults": {("-b", "--batch-size"): "2500", ("-t", "--timeout"): "1500",
+                     ("--tries",): "2", ("-u", "--ulimit"): "5000",
+                     ("--no-config", "-n", "-c", "--config-path"): None},
+        "root": False, "hostnames": True,
+        "install": "sudo apt install rustscan   (or: cargo install rustscan)",
+    },
+    "naabu": {
+        "binary": "naabu", "command": _naabu_command, "parse": _parse_naabu,
+        "output_file": False, "defaults": {},
+        "root": False, "hostnames": True,
+        "install": "sudo apt install naabu   (or: go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest)",
+    },
+    "masscan": {
+        "binary": "masscan", "command": _masscan_command, "parse": _parse_masscan,
+        "output_file": True,
+        "defaults": {("--rate", "--max-rate"): "1000", ("--wait",): "3"},
+        "root": True, "hostnames": False,
+        "install": "sudo apt install masscan",
+    },
+}
+
+# Nmap options that select ports some other way, or a scan that is not a TCP
+# port scan: they can't be combined with a discovery engine.
+_DISCOVERY_CONFLICTS = {
+    "--top-ports": "--top-ports", "-F": "-F", "--port-ratio": "--port-ratio",
+    "-sn": "-sn (no port scan)", "-sU": "-sU (UDP)", "-sY": "-sY (SCTP)",
+    "-sZ": "-sZ (SCTP)", "-sO": "-sO (IP protocol scan)",
+}
+
+
+def _port_spec(ranges):
+    return ",".join(str(low) if low == high else f"{low}-{high}" for low, high in ranges)
+
+
+def parse_port_ranges(spec):
+    """Turn an Nmap TCP port spec ("22,80,1000-2000", "-", "-1024") into
+    sorted, merged (low, high) ranges. Raises ValueError for anything a
+    discovery engine can't scan, such as service names or U:/S: ports."""
+    ranges = []
+    for part in spec.split(","):
+        part = part.strip()
+        if part.upper().startswith("T:"):
+            part = part[2:]
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d*)-(\d*)|(\d+)", part)
+        if not match:
+            raise ValueError(f"unsupported port '{part}' (use numbers and ranges, TCP only)")
+        if match.group(3):
+            low = high = int(match.group(3))
+        else:
+            low = int(match.group(1) or 1)
+            high = int(match.group(2) or 65535)
+        if not 0 <= low <= high <= 65535:
+            raise ValueError(f"bad port range '{part}'")
+        ranges.append((max(low, 1), high))
+    if not ranges:
+        raise ValueError("no ports given")
+    ranges.sort()
+    merged = [ranges[0]]
+    for low, high in ranges[1:]:
+        if low <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def split_port_option(nmap_extra):
+    """Return (port spec or None, nmap_extra without -p)."""
+    spec, rest, index = None, [], 0
+    while index < len(nmap_extra):
+        token = nmap_extra[index]
+        if token == "-p" and index + 1 < len(nmap_extra):
+            spec = nmap_extra[index + 1]
+            index += 2
+            continue
+        if token.startswith("-p") and len(token) > 2 and not token.startswith("-Pn"):
+            spec = token[2:]
+            index += 1
+            continue
+        rest.append(token)
+        index += 1
+    return spec, rest
+
+
+def discovery_conflicts(nmap_extra):
+    """Return the Nmap options in nmap_extra that a discovery engine can't honour."""
+    found = []
+    for token in nmap_extra:
+        option = token.split("=", 1)[0]
+        if option in _DISCOVERY_CONFLICTS:
+            found.append(_DISCOVERY_CONFLICTS[option])
+    return list(dict.fromkeys(found))
+
+
+def _nmap_exclusions(nmap_extra):
+    """Return the --exclude/--excludefile entries in nmap_extra as strings."""
+    entries, index = [], 0
+    while index < len(nmap_extra):
+        option, separator, value = nmap_extra[index].partition("=")
+        if option in ("--exclude", "--excludefile"):
+            if not separator:
+                index += 1
+                value = nmap_extra[index] if index < len(nmap_extra) else ""
+            if option == "--exclude":
+                entries.extend(item.strip() for item in value.split(",") if item.strip())
+            else:
+                try:
+                    with open(value, encoding="utf-8-sig") as file:
+                        for line in file:
+                            entries.extend(line.split("#", 1)[0].split())
+                except OSError:
+                    pass
+        index += 1
+    return entries
+
+
+def _excluded_addresses(entries):
+    """Return (set of excluded addresses, list of excluded networks)."""
+    addresses, networks = set(), []
+    for entry in entries:
+        octet_range = parse_last_octet_range(entry)
+        if octet_range:
+            addresses.update(ipaddress.ip_address(value)
+                             for value in range(int(octet_range[0]), int(octet_range[1]) + 1))
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+            continue
+        except ValueError:
+            pass
+        resolved, _ = resolve_scan_target(entry, timeout=5)
+        address = _ip_or_none(resolved)
+        if address is not None:
+            addresses.add(address)
+    return addresses, networks
+
+
+def discovery_hosts(target, nmap_extra):
+    """Return the host list a discovery engine should probe for a network
+    target (CIDR or last-octet range), without Nmap's exclusions. Returns
+    None for a single host. Raises ValueError for a network that is too big."""
+    octet_range = parse_last_octet_range(target)
+    if octet_range:
+        candidates = [ipaddress.ip_address(value)
+                      for value in range(int(octet_range[0]), int(octet_range[1]) + 1)]
+    elif "/" in target:
+        network = ipaddress.ip_network(target.split("%", 1)[0], strict=False)
+        if network.num_addresses > DISCOVERY_MAX_HOSTS:
+            raise ValueError(f"{target} has {network.num_addresses} addresses; split it into "
+                             f"networks of at most {DISCOVERY_MAX_HOSTS} (a /16)")
+        candidates = list(network.hosts()) if network.num_addresses > 2 else list(network)
+    else:
+        return None
+    addresses, networks = _excluded_addresses(_nmap_exclusions(nmap_extra))
+    return [str(address) for address in candidates
+            if address not in addresses
+            and not any(address.version == net.version and address in net for net in networks)]
+
+
+class Discovery:
+    """A configured discovery engine for one run."""
+
+    def __init__(self, engine, extra, port_ranges, log_dir):
+        self.engine = engine
+        self.spec = DISCOVERY_ENGINES[engine]
+        self.extra = list(extra)
+        self.ranges = port_ranges
+        self.log_dir = log_dir
+
+    def binary(self):
+        return shutil.which(self.spec["binary"])
+
+    def _defaults(self):
+        """Default options the user didn't set in --discovery-args (a value
+        of None is a flag). Tools refuse an option given twice."""
+        present = {token.split("=", 1)[0] for token in self.extra}
+        options = []
+        for aliases, value in self.spec["defaults"].items():
+            if not present & set(aliases):
+                options += [aliases[0]] if value is None else [aliases[0], value]
+        return options
+
+    def command(self, target_arg, out_file):
+        command = self.spec["command"](tool_path(self.spec["binary"]), target_arg,
+                                       self.ranges, self.extra, out_file)
+        return command + self._defaults() + self.extra
+
+    def run(self, target, nmap_extra, show=print):
+        """Probe one target. Returns (status, {host: set(ports)}, detail):
+        status is OK, FAILED or FATAL (a usage error that would hit every host)."""
+        os.makedirs(self.log_dir, exist_ok=True)
+        base = os.path.join(self.log_dir, f"{sanitize_filename(target)}.{self.engine}")
+        log_path, out_file = base + ".txt", base + ".out"
+        try:
+            hosts = discovery_hosts(target, nmap_extra)
+        except ValueError as error:
+            return "FATAL", {}, str(error)
+        if hosts is not None:
+            if not hosts:
+                return "OK", {}, ""
+            target_arg = base + ".targets"
+            with open(target_arg, "w", encoding="utf-8") as file:
+                file.write("".join(host + "\n" for host in hosts))
+        else:
+            target_arg = target
+            if not self.spec["hostnames"] and _ip_or_none(target) is None:
+                resolved, _ = resolve_scan_target(target, timeout=5)
+                if _ip_or_none(resolved) is None:
+                    return "FAILED", {}, f"could not resolve {target} for {self.engine}"
+                target_arg = resolved
+        command = self.command(target_arg, out_file)
+        show(c(C.DIM, f"  Ports   : {' '.join(command)}"))
+        if os.path.exists(out_file):
+            os.remove(out_file)
+        started = time.time()
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    errors="replace", check=False)
+        except OSError as error:
+            return "FATAL", {}, f"could not start {self.engine}: {error}"
+        output = result.stdout or ""
+        if self.spec["output_file"]:
+            try:
+                with open(out_file, encoding="utf-8", errors="replace") as file:
+                    parsed_text = file.read()
+            except OSError:
+                parsed_text = ""
+        else:
+            parsed_text = output
+        with open(log_path, "w", encoding="utf-8") as file:
+            file.write("$ " + " ".join(command) + "\n" + output
+                       + (("\n" + parsed_text) if self.spec["output_file"] else ""))
+        if result.returncode != 0:
+            last = [line for line in output.splitlines() if line.strip()][-3:]
+            detail = (f"{self.engine} exited with status {result.returncode}"
+                      + (": " + " | ".join(last) if last else "") + f"; log: {log_path}")
+            # Exit status 2 is a command-line usage error (bad --discovery-args).
+            return ("FATAL" if result.returncode == 2 else "FAILED"), {}, detail
+        found = self.spec["parse"](parsed_text)
+        ports = sorted({port for host_ports in found.values() for port in host_ports})
+        took = round(time.time() - started, 2)
+        if ports:
+            show(c(C.GREEN, f"  [+] {self.engine} found {len(ports)} open TCP port(s) on "
+                            f"{len(found)} host(s) in {took}s: {_port_spec([(p, p) for p in ports])}"))
+        else:
+            show(c(C.DIM, f"  [i] {self.engine} found no open TCP ports in {took}s"))
+        return "OK", found, ""
+
+
+# Nmap options kept for the host-discovery-only run that records a target on
+# which the engine found no open ports (other options would clash with -sn).
+_SN_KEEP_FLAGS = {"-Pn", "-n", "-R", "-6", "--system-dns", "--reason", "-v", "-vv", "-d"}
+_SN_KEEP_WITH_VALUE = {"--host-timeout", "-e", "--dns-servers", "-S", "--source-port", "-g",
+                       "--max-retries", "--min-rate", "--max-rate", "--exclude", "--excludefile",
+                       "--ttl", "--data-length", "--initial-rtt-timeout", "--max-rtt-timeout"}
+
+
+def _host_discovery_args(nmap_extra):
+    kept, index = ["-sn"], 0
+    while index < len(nmap_extra):
+        token = nmap_extra[index]
+        option = token.split("=", 1)[0]
+        if token in _SN_KEEP_FLAGS or re.fullmatch(r"-T[0-5]", token):
+            kept.append(token)
+        elif option in _SN_KEEP_WITH_VALUE:
+            kept.append(token)
+            if "=" not in token and index + 1 < len(nmap_extra):
+                index += 1
+                kept.append(nmap_extra[index])
+        index += 1
+    return kept
+
+
+def discovery_plan(discovery, target, nmap_extra, show=print):
+    """Run the discovery engine for target and work out the Nmap run.
+
+    Returns (status, nmap_extra, scan_targets, detail). With open ports, Nmap
+    gets -p <found ports> -Pn (the engine proved the host is up) and, for a
+    network target, only the hosts that had open ports. With none, Nmap does a
+    host-discovery-only run (-sn) so the target still gets a real report.
+    """
+    status, found, detail = discovery.run(target, nmap_extra, show)
+    if status != "OK":
+        return status, nmap_extra, None, detail
+    _, without_ports = split_port_option(nmap_extra)
+    ports = sorted({port for host_ports in found.values() for port in host_ports})
+    if not ports:
+        return "OK", _host_discovery_args(without_ports), None, ""
+    extra = list(without_ports)
+    if not has_nmap_option(extra, "-Pn"):
+        extra.append("-Pn")
+    extra += ["-p", _port_spec([(port, port) for port in ports])]
+    scan_targets = None
+    if is_network_target(target):
+        scan_targets = sorted(found, key=lambda host: (_ip_or_none(host) is None,
+                                                       _ip_or_none(host) or ipaddress.ip_address(0), host))
+    return "OK", extra, scan_targets, ""
+
+
+def make_discovery(args, output_dir):
+    """Return a Discovery for this run, or None for plain Nmap. Exits on a setup error."""
+    if not args.engine or args.engine == "nmap":
+        return None
+    spec = DISCOVERY_ENGINES[args.engine]
+    if shutil.which(spec["binary"]) is None:
+        print(c(C.RED + C.BOLD, f"\n  [!] {spec['binary']} not found in PATH."))
+        print(c(C.YELLOW, f"      Install it: {spec['install']}"))
+        sys.exit(1)
+    if spec["root"] and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print(c(C.RED + C.BOLD, f"\n  [!] {args.engine} needs root (raw packets). Re-run with sudo."))
+        sys.exit(1)
+    port_spec, _ = split_port_option(args.nmap_extra)
+    ranges = parse_port_ranges(port_spec) if port_spec else ALL_TCP_PORTS
+    return Discovery(args.engine, args.discovery_extra, ranges, os.path.join(output_dir, "discovery"))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 #  SCAN FILE INSPECTION
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1972,7 +2449,9 @@ def progress_bar(done, total):
 #  NMAP — BUILD COMMAND
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _build_nmap_command(target, output_file, nmap_extra, use_pn=False):
+def _build_nmap_command(target, output_file, nmap_extra, use_pn=False, scan_targets=None):
+    """scan_targets: the hosts to give Nmap instead of target (a port
+    discovery engine narrowed a network target to the hosts with open ports)."""
     cmd = [tool_path("nmap")]
 
     # Show Nmap progress every 15 seconds
@@ -1990,7 +2469,7 @@ def _build_nmap_command(target, output_file, nmap_extra, use_pn=False):
         cmd.extend(nmap_extra)
 
     xml_file = f"{os.path.splitext(output_file)[0]}.xml"
-    cmd.extend(["-oN", output_file, "-oX", xml_file, "--", target])
+    cmd.extend(["-oN", output_file, "-oX", xml_file, "--", *(scan_targets or [target])])
 
     return cmd
    
@@ -2032,8 +2511,8 @@ def _rclear():
     sys.stdout.flush()
 
 
-def run_nmap_scan(target, output_file, nmap_extra, use_pn=False):
-    cmd = _build_nmap_command(target, output_file, nmap_extra, use_pn)
+def run_nmap_scan(target, output_file, nmap_extra, use_pn=False, scan_targets=None):
+    cmd = _build_nmap_command(target, output_file, nmap_extra, use_pn, scan_targets)
 
     _rprint(c(C.DIM, "  Command : " + " ".join(cmd)))
     _rprint(c(C.DIM, "─" * 70))
@@ -2292,20 +2771,31 @@ def nmap_fatal_reason(lines):
     return "\n".join(lines[-NMAP_FATAL_CONTEXT_LINES:])
 
 
-def run_nmap_quiet(target, output_file, nmap_extra, use_pn, retries):
+def run_nmap_quiet(target, output_file, nmap_extra, use_pn, retries, discovery=None):
     """Run a non-interactive scan.
 
     Returns (status, attempts, detail): status is COMPLETE, DOWN, FAILED or
     FATAL. For FAILED/FATAL, Nmap's console output is saved beside the report
     as <target>.error.log; detail explains the failure and names that log
-    (FATAL: Nmap's error lines).
+    (FATAL: Nmap's error lines). With a discovery engine, it runs first on
+    every attempt and Nmap scans only the ports it found.
     """
     error_log = f"{os.path.splitext(output_file)[0]}.error.log"
     output = ""
     reason = ""
     for attempt in range(1, retries + 2):
+        scan_args, scan_targets = nmap_extra, None
+        if discovery:
+            status, scan_args, scan_targets, detail = discovery_plan(
+                discovery, target, nmap_extra, show=lambda text: None)
+            if status == "FATAL":
+                return "FATAL", attempt, detail
+            if status != "OK":
+                reason = detail
+                output = detail + "\n"
+                continue
         result = subprocess.run(
-            _build_nmap_command(target, output_file, nmap_extra, use_pn),
+            _build_nmap_command(target, output_file, scan_args, use_pn, scan_targets),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -2585,6 +3075,11 @@ def _build_tab_command(args):
         cmd.extend(["--metadata-csv", args.metadata_csv])
     if args.html_report:
         cmd.append("--html-report")
+    engine = getattr(args, "engine", None)
+    if engine in DISCOVERY_ENGINES:
+        cmd.append(f"--{engine}")
+        if getattr(args, "discovery_args", ""):
+            cmd.extend(["--discovery-args", args.discovery_args])
     cmd.extend(["--yes", "--no-auto-tabs"])
     return cmd
 
@@ -3268,6 +3763,7 @@ def main():
 
     output_dir = args.output
     os.makedirs(output_dir, exist_ok=True)
+    discovery = make_discovery(args, output_dir)
     # Outcomes logged from here on belong to this run; the summary reconciles
     # against these only, so leftovers from an earlier run can't hide a target.
     run_started = run_start_time()
@@ -3306,6 +3802,9 @@ def main():
                        "--host-timeout to change it, or --host-timeout 0 for none)"))
     if args.nmap_args:
         print(c(C.CYAN, f"  Nmap args: {args.nmap_args}"))
+    if discovery:
+        print(c(C.CYAN, f"  Ports    : {discovery.engine} checks TCP {_port_spec(discovery.ranges)} "
+                        "first; Nmap scans only the open ones"))
     print()
 
     # ── Log files ─────────────────────────────────────────────────────────────
@@ -3401,11 +3900,11 @@ def main():
     def needs_wrapper_ping(target):
         return not nmap_uses_pn and not args.skip_ping and not is_network_target(target)
 
-    def print_fatal_stop():
+    def print_fatal_stop(tool="Nmap"):
         print(c(C.RED + C.BOLD,
-                "\n  [x] Stopping: Nmap refused to run with these arguments/privileges, so every "
+                f"\n  [x] Stopping: {tool} refused to run with these arguments/privileges, so every "
                 "remaining host would fail the same way."))
-        print(c(C.RED, "      Fix the Nmap arguments (or run with the needed privileges) and "
+        print(c(C.RED, f"      Fix the {tool} arguments (or run with the needed privileges) and "
                        "re-run with --resume. Unscanned targets are listed as unaccounted."))
 
     if args.parallel > 1:
@@ -3430,7 +3929,8 @@ def main():
             if needs_wrapper_ping(target) and not ping_host(target):
                 return "NO_PING", 0, ""
             status, attempts, detail = run_nmap_quiet(
-                target, report_path(target), args.nmap_extra, nmap_uses_pn, args.retries)
+                target, report_path(target), args.nmap_extra, nmap_uses_pn, args.retries,
+                discovery)
             if status == "FATAL":
                 fatal_seen.set()
             return status, attempts, detail
@@ -3461,10 +3961,11 @@ def main():
                     log_to_file(failed_file, ip)
                     fatal_detail = fatal_detail or detail
         if fatal_detail:
-            print(c(C.RED + C.BOLD, "\n  [x] Nmap stopped with a fatal error:"))
+            tool = discovery.engine if discovery and discovery.engine in fatal_detail else "Nmap"
+            print(c(C.RED + C.BOLD, f"\n  [x] {tool} stopped with a fatal error:"))
             for line in fatal_detail.splitlines():
                 print(c(C.RED, f"      {line}"))
-            print_fatal_stop()
+            print_fatal_stop(tool)
         finish()
         return
 
@@ -3593,8 +4094,20 @@ def main():
             start  = time.time()
             attempt = 0
             failure_reason = ""
+            fatal_tool = "Nmap"
             while True:
-                result = run_nmap_scan(ip, output_file, args.nmap_extra, use_pn)
+                scan_args, scan_targets, plan_status = args.nmap_extra, None, "OK"
+                if discovery:
+                    plan_status, scan_args, scan_targets, plan_detail = discovery_plan(
+                        discovery, ip, args.nmap_extra)
+                if plan_status == "FATAL":
+                    print(c(C.RED + C.BOLD, f"  [x] {discovery.engine} stopped with a fatal error:"))
+                    print(c(C.RED, f"      {plan_detail}"))
+                    result, fatal_tool = "FATAL", discovery.engine
+                elif plan_status != "OK":
+                    result, failure_reason = False, plan_detail
+                else:
+                    result = run_nmap_scan(ip, output_file, scan_args, use_pn, scan_targets)
                 if result is True:
                     # Wait up to 2s for nmap to flush the file
                     for _ in range(4):
@@ -3605,7 +4118,7 @@ def main():
                     if report_status not in {"COMPLETE", "DOWN"}:
                         result = False
                         failure_reason = REPORT_STATUS_PROBLEMS[report_status]
-                elif result is False:
+                elif result is False and plan_status == "OK":
                     failure_reason = "Nmap exited with an error"
                 if result is not False or attempt >= args.retries:
                     break
@@ -3619,7 +4132,7 @@ def main():
 
             elif result == "FATAL":
                 log_to_file(failed_file, ip)
-                print_fatal_stop()
+                print_fatal_stop(fatal_tool)
                 break
 
             elif result is True:
