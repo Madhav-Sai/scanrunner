@@ -431,6 +431,62 @@ class PowerShellCompletionInstallTests(unittest.TestCase):
         self.assertEqual(declared - set(installer.OPTIONS), set())
 
 
+class EngineInstallTests(unittest.TestCase):
+    """install.py --engines: one apt/brew call per missing engine, never for installed ones."""
+
+    def install(self, system, present, available, installs_ok=True, root=False):
+        installed = set(present)
+        calls = []
+
+        def which(name):
+            return f"/usr/bin/{name}" if name in installed or name in available else None
+
+        def run(command, check=False):
+            calls.append(command)
+            name = command[-1]
+            if installs_ok and name in installer.ENGINES:
+                installed.add(name)
+            return subprocess.CompletedProcess(command, 0 if installs_ok else 100)
+
+        with mock.patch.object(installer.shutil, "which", side_effect=which), \
+                mock.patch.object(installer.subprocess, "run", side_effect=run), \
+                mock.patch.object(installer.os, "geteuid", create=True, return_value=0 if root else 1000), \
+                mock.patch.object(installer, "info"), mock.patch.object(installer, "success"), \
+                mock.patch.object(installer, "warn") as warn, \
+                mock.patch("builtins.print") as printed:
+            installer.install_engines(system, list(installer.ENGINES))
+        return calls, warn, printed
+
+    def test_apt_installs_only_missing_engines_with_sudo(self):
+        calls, warn, _ = self.install("linux", present={"naabu"}, available={"apt-get"})
+        self.assertEqual(calls, [["sudo", "apt-get", "update"],
+                                 ["sudo", "apt-get", "install", "-y", "rustscan"],
+                                 ["sudo", "apt-get", "install", "-y", "masscan"]])
+        warn.assert_not_called()
+
+    def test_root_needs_no_sudo_and_brew_is_used_on_macos(self):
+        calls, _, _ = self.install("linux", present=set(), available={"apt-get"}, root=True)
+        self.assertEqual(calls[1], ["apt-get", "install", "-y", "rustscan"])
+        calls, _, _ = self.install("macos", present=set(), available={"brew"})
+        self.assertEqual(calls, [["brew", "install", name] for name in installer.ENGINES])
+
+    def test_failed_package_gets_another_way_to_install(self):
+        _, warn, printed = self.install("linux", present=set(), available={"apt-get"}, installs_ok=False)
+        self.assertIn("rustscan, naabu, masscan", warn.call_args.args[0])
+        self.assertIn("cargo install rustscan", " ".join(str(c.args) for c in printed.call_args_list))
+
+    def test_no_package_manager_only_prints_instructions(self):
+        calls, warn, _ = self.install("windows", present=set(), available=set())
+        self.assertEqual(calls, [])
+        self.assertIn("Install these yourself", warn.call_args.args[0])
+
+    def test_engine_list_option(self):
+        self.assertEqual(installer.engine_list("all"), installer.ENGINES)
+        self.assertEqual(installer.engine_list("masscan, rustscan"), ["masscan", "rustscan"])
+        with self.assertRaises(installer.argparse.ArgumentTypeError):
+            installer.engine_list("nmap")
+
+
 class WindowsPingTests(unittest.TestCase):
     """Windows ping exits 0 on 'Destination ... unreachable'; only replies count."""
 

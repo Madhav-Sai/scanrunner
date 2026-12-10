@@ -356,6 +356,82 @@ def dependency_report(system: str) -> None:
     else:
         warn("NetExec was not found. It is optional and only required for -nxc mode.")
 
+    missing = [name for name in ENGINES if not shutil.which(name)]
+    for name in ENGINES:
+        if name not in missing:
+            success(f"{name} detected (--{name})")
+    if missing:
+        warn("Optional port discovery engines not found: " + ", ".join(missing)
+             + ". Install them with: python3 install.py --engines")
+
+
+# Optional port discovery engines (scanrunner --rustscan/--naabu/--masscan).
+ENGINES = ["rustscan", "naabu", "masscan"]
+ENGINE_HINTS = {
+    "rustscan": "cargo install rustscan   (or a release from https://github.com/RustScan/RustScan/releases)",
+    "naabu": "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest   (needs libpcap-dev)",
+    "masscan": "build from https://github.com/robertdavidgraham/masscan",
+}
+
+
+def install_engines(system: str, requested: list[str]) -> None:
+    """Install the requested engines that are missing, one package at a time
+    so one unavailable package doesn't stop the others."""
+    missing = [name for name in requested if not shutil.which(name)]
+    for name in requested:
+        if name not in missing:
+            success(f"{name} already installed")
+    if not missing:
+        return
+    if system == "linux" and shutil.which("apt-get"):
+        sudo = [] if os.geteuid() == 0 else ["sudo"]
+        info("Installing with apt: " + ", ".join(missing))
+        try:
+            subprocess.run([*sudo, "apt-get", "update"], check=False)
+        except OSError as error:
+            warn(f"Could not run apt-get: {error}")
+            missing_hint(missing)
+            return
+        manager = [*sudo, "apt-get", "install", "-y"]
+    elif system == "macos" and shutil.which("brew"):
+        info("Installing with Homebrew: " + ", ".join(missing))
+        manager = ["brew", "install"]
+    else:
+        warn("No supported package manager (apt on Kali/Debian/Ubuntu, Homebrew on macOS). "
+             "Install these yourself:")
+        missing_hint(missing)
+        return
+    failed = []
+    for name in missing:
+        try:
+            ok = subprocess.run([*manager, name], check=False).returncode == 0
+        except OSError:
+            ok = False
+        if ok and shutil.which(name):
+            success(f"Installed {name}")
+        else:
+            failed.append(name)
+    if failed:
+        warn("Could not install from the package manager: " + ", ".join(failed)
+             + ". Other ways to install:")
+        missing_hint(failed)
+
+
+def missing_hint(names: list[str]) -> None:
+    for name in names:
+        print(f"    {name}: {ENGINE_HINTS[name]}")
+
+
+def engine_list(value: str) -> list[str]:
+    names = [name.strip().lower() for name in value.split(",") if name.strip()]
+    if names == ["all"]:
+        return list(ENGINES)
+    unknown = sorted(set(names) - set(ENGINES))
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(
+            f"choose from {', '.join(ENGINES)} or all (got: {', '.join(unknown) or 'nothing'})")
+    return list(dict.fromkeys(names))
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Install scanrunner and shell completion")
@@ -364,6 +440,9 @@ def parse_args() -> argparse.Namespace:
     location.add_argument("--system", action="store_true", help="install launcher system-wide (Unix default)")
     parser.add_argument("--shell", choices=("auto", "zsh", "bash", "fish", "powershell", "none"), default="auto")
     parser.add_argument("--no-completion", action="store_true", help="do not install shell completion")
+    parser.add_argument("--engines", nargs="?", const=list(ENGINES), type=engine_list, metavar="LIST",
+                        help="also install the port discovery engines (apt or Homebrew): all, or a "
+                             "comma list from rustscan,naabu,masscan (default: all)")
     return parser.parse_args()
 
 
@@ -392,6 +471,8 @@ def main() -> None:
     if not args.no_completion and shell != "none":
         install_completion(shell, system)
 
+    if args.engines:
+        install_engines(system, args.engines)
     dependency_report(system)
     print()
     success("scanrunner installation completed")

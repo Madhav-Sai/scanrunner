@@ -200,13 +200,27 @@ PowerShell window afterward.
 --system            Request a system-wide Unix installation
 --shell SHELL       auto, zsh, bash, fish, powershell, or none
 --no-completion     Install without shell completion
+--engines [LIST]    Also install the port discovery engines with apt (Kali,
+                    Debian, Ubuntu) or Homebrew (macOS): all by default, or a
+                    comma list such as rustscan,naabu
 ```
+
+```bash
+python3 install.py --engines                 # rustscan, naabu and masscan
+python3 install.py --engines rustscan        # just RustScan
+```
+
+Only missing engines are installed, one package at a time; if the package
+manager can't provide one, the installer prints another way to get it
+(`cargo install rustscan`, `go install ...naabu...`). On Windows it only prints
+instructions.
 
 ### Dependencies
 
 The installer checks dependencies and prints the relevant platform guidance.
 Nmap is required for scanning. NetExec is optional and is only required for
-`-nxc` mode.
+`-nxc` mode. RustScan, naabu and masscan are optional and only needed for
+`--rustscan`, `--naabu` and `--masscan`; the installer reports which are found.
 
 #### Debian / Ubuntu / Kali
 

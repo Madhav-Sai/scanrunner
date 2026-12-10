@@ -96,7 +96,8 @@ FAKE_DISCOVERY = r'''#!{python}
 """Fake {name}: open ports per host come from $FAKE_DISCOVERY_PORTS (JSON)."""
 import json, os, sys, time
 argv = sys.argv[1:]
-with open(os.path.join(os.environ["FAKE_DISCOVERY_LOG"], "%020d.json" % time.time_ns()), "w") as f:
+# One file per call (time + pid): parallel runs can share a timestamp on Windows.
+with open(os.path.join(os.environ["FAKE_DISCOVERY_LOG"], "%020d-%d.json" % (time.time_ns(), os.getpid())), "w") as f:
     f.write(json.dumps(["{name}"] + argv))
 if os.environ.get("FAKE_DISCOVERY_EXIT"):
     print("error: unexpected argument '--bogus' found")
