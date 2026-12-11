@@ -792,6 +792,28 @@ by what they mean rather than uniformly — SMBv1 enabled, signing disabled,
 RDP without NLA, and a successful null-auth attempt are red findings; their
 safe counterparts are green.
 
+With `smb-signing` (or `all`) in an SMB run, the table is followed by the hosts
+grouped by signing, each with IP, hostname and OS:
+
+```text
+  SMB SIGNING NOT REQUIRED (signing:False) — relay targets: 1
+    IP        HOSTNAME  OS
+    10.0.0.9  WS01      Windows 10 Build 19041 x64
+  SMB SIGNING REQUIRED (signing:True): 1
+    IP        HOSTNAME  OS
+    10.0.0.5  DC01      Windows Server 2019 Build 17763 x64
+  NO SIGNING RESULT (no SMB answer): 1
+    10.0.0.77
+```
+
+The two groups are also saved as IP lists, one per line:
+`nxc-smb-signing-false-<timestamp>.txt` (ready for `ntlmrelayx.py -tf`) and
+`nxc-smb-signing-true-<timestamp>.txt`.
+
+```bash
+scanrunner -f alive.txt --nxc smb --nxc-query hostname,os,smb-signing
+```
+
 Focused fields are `os`, `hostname`, `smbv1`, `smb-signing`, `null-auth`, and
 `rdp-nla`; `--nxc-query all` shows every field. NetExec options and modules are
 not restricted by scanrunner, so use only those authorized for your engagement.
@@ -971,37 +993,34 @@ Built for Security Professionals
 
 ## Shell Tab Completion
 
-scanrunner can generate and install completion for Zsh and Bash.
+`python3 install.py` installs completion for every shell it finds — Zsh, Bash
+and Fish — not just your login shell (Kali opens terminals in Zsh even when the
+login shell is Bash). Run under `sudo`, it still writes to your own home, not
+root's. Open a new terminal afterwards, or run `exec zsh` / `exec bash`.
 
-### Zsh
+Then Tab completes options, target files, output directories, Nmap templates,
+NetExec protocols (`--nxc <Tab>`) and NXC query fields, including comma lists
+(`--nxc-query os,<Tab>`).
 
-```bash
-scanrunner --install-completion zsh
-```
-
-If `~/.zsh/completions` is not already in your completion path, add these lines
-to `~/.zshrc` and restart the shell:
-
-```bash
-fpath=(~/.zsh/completions $fpath)
-autoload -Uz compinit && compinit
-```
-
-Then pressing Tab completes scanrunner options, target files, output directories,
-Nmap templates, NetExec protocols, and NXC query fields.
-
-### Bash
+Install or refresh completion only:
 
 ```bash
-scanrunner --install-completion bash
+python3 install.py --shell zsh
+python3 install.py --shell bash
 ```
 
-Completion scripts can also be printed without installing them:
+Or load it by hand from the script itself:
 
 ```bash
-scanrunner --completion zsh
-scanrunner --completion bash
+mkdir -p ~/.zsh/completions && scanrunner --completion zsh > ~/.zsh/completions/_scanrunner
+# then in ~/.zshrc:  fpath=(~/.zsh/completions $fpath); autoload -Uz compinit && compinit
+
+scanrunner --completion bash > ~/.local/share/bash-completion/completions/scanrunner
 ```
+
+Nothing on Tab? Check that the shell sees it: `print -r $_comps[scanrunner]`
+(Zsh, should print `_scanrunner`) or `complete -p scanrunner` (Bash). In Zsh,
+`rm ~/.zcompdump*` and open a new terminal if it still says nothing.
 
 ## Regression Tests
 

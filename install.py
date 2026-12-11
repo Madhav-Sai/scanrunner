@@ -83,6 +83,36 @@ def detect_shell(system: str, requested: str) -> str:
     return "zsh" if system == "macos" else "bash"
 
 
+def completion_shells(system: str, requested: str) -> list[str]:
+    """Shells to install completion for.
+
+    With --shell auto on Linux/macOS this is every supported shell that is
+    installed, not just $SHELL: Kali opens terminals in zsh even when the login
+    shell (or the shell running the installer, e.g. under sudo) is bash.
+    """
+    first = detect_shell(system, requested)
+    if requested != "auto" or system == "windows":
+        return [first]
+    found = [name for name in ("zsh", "bash", "fish") if shutil.which(name)]
+    return [first] + [name for name in found if name != first]
+
+
+def completion_home() -> tuple[Path, tuple[int, int] | None]:
+    """Home directory that completion belongs in, and the owner to give files.
+
+    Under sudo, HOME is root's, but the person who will press Tab is SUDO_USER.
+    """
+    sudo_user = os.environ.get("SUDO_USER")
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and sudo_user and sudo_user != "root":
+        try:
+            import pwd
+            entry = pwd.getpwnam(sudo_user)
+            return Path(entry.pw_dir), (entry.pw_uid, entry.pw_gid)
+        except (ImportError, KeyError):
+            pass
+    return Path.home(), None
+
+
 def run(command: list[str]) -> None:
     try:
         subprocess.run(command, check=True)
@@ -187,7 +217,7 @@ _scanrunner() {{
     '--template[use Nmap template]:template:({profiles})' \\
     '--preset[use Nmap preset]:preset:({profiles})' \\
     '(-nxc --nxc)'{{-nxc,--nxc}}'[run NetExec protocol]:protocol:({protocols})' \\
-    '--nxc-query[NXC result fields]:query:({queries})' \\
+    '--nxc-query[NXC result fields, comma separated]:query:_values -s , query {queries}' \\
     '(-o --output)'{{-o,--output}}'[output directory]:directory:_directories' \\
     '--exclude[exclude target or CIDR]:target:' \\
     '--exclude-file[Nmap exclusion file]:file:_files' \\
@@ -221,7 +251,12 @@ def bash_completion() -> str:
     case "$prev" in
         --profile|--template|--preset) COMPREPLY=( $(compgen -W "{' '.join(PROFILES)}" -- "$cur") ); return ;;
         -nxc|--nxc) COMPREPLY=( $(compgen -W "{' '.join(NXC_PROTOCOLS)}" -- "$cur") ); return ;;
-        --nxc-query) COMPREPLY=( $(compgen -W "{' '.join(NXC_QUERIES)}" -- "$cur") ); return ;;
+        --nxc-query)
+            # Comma lists: complete only the part after the last comma.
+            local done="" part="$cur"
+            [[ "$cur" == *,* ]] && done="${{cur%,*}}," && part="${{cur##*,}}"
+            COMPREPLY=( $(compgen -P "$done" -W "{' '.join(NXC_QUERIES)}" -- "$part") )
+            compopt -o nospace 2>/dev/null; return ;;
         -f|--file|--exclude-file|--scope-file|--metadata-csv) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
         -o|--output|--status|--diff) COMPREPLY=( $(compgen -d -- "$cur") ); return ;;
     esac
@@ -241,6 +276,7 @@ def fish_completion() -> str:
     lines.extend([
         f"complete -c scanrunner -n '__fish_seen_subcommand_from --profile --template --preset' -a '{' '.join(PROFILES)}'",
         f"complete -c scanrunner -n '__fish_seen_subcommand_from -nxc --nxc' -a '{' '.join(NXC_PROTOCOLS)}'",
+        f"complete -c scanrunner -l nxc-query -x -a '{' '.join(NXC_QUERIES)}'",
     ])
     return "\n".join(lines) + "\n"
 
@@ -296,26 +332,41 @@ def powershell_profiles() -> tuple[list[Path], bool]:
 
 
 def install_completion(shell: str, system: str) -> None:
-    home = Path.home()
+    home, owner = completion_home()
+
+    def own(*paths: Path) -> None:
+        # Files written under sudo must belong to the user, not root.
+        if owner:
+            for path in paths:
+                try:
+                    os.chown(path, *owner)
+                except OSError:
+                    pass
+
     if shell == "zsh":
         completion_dir = home / ".zsh/completions"
         completion_dir.mkdir(parents=True, exist_ok=True)
         completion_file = completion_dir / "_scanrunner"
         completion_file.write_text(zsh_completion(), encoding="utf-8")
         replace_managed_block(home / ".zshrc", "fpath=(~/.zsh/completions $fpath)\nautoload -Uz compinit && compinit")
+        own(home / ".zsh", completion_dir, completion_file, home / ".zshrc")
         success(f"Installed Zsh completion: {completion_file}")
     elif shell == "bash":
         completion_dir = home / ".local/share/bash-completion/completions"
         completion_dir.mkdir(parents=True, exist_ok=True)
         completion_file = completion_dir / "scanrunner"
         completion_file.write_text(bash_completion(), encoding="utf-8")
+        own(home / ".local", home / ".local/share", home / ".local/share/bash-completion",
+            completion_dir, completion_file)
         success(f"Installed Bash completion: {completion_file}")
         if system == "macos":
             replace_managed_block(home / ".bash_profile", f"source {completion_file}")
+            own(home / ".bash_profile")
     elif shell == "fish":
         completion_file = home / ".config/fish/completions/scanrunner.fish"
         completion_file.parent.mkdir(parents=True, exist_ok=True)
         completion_file.write_text(fish_completion(), encoding="utf-8")
+        own(home / ".config/fish", completion_file.parent, completion_file)
         success(f"Installed Fish completion: {completion_file}")
     elif shell == "powershell":
         completion_file = home / "Documents/PowerShell/scanrunner-completion.ps1"
@@ -451,6 +502,7 @@ def main() -> None:
     source = project_script()
     system = detect_os()
     shell = detect_shell(system, args.shell)
+    shells = completion_shells(system, args.shell)
 
     info(f"Operating system: {platform.system()} {platform.release()} ({platform.machine()})")
     info(f"Python: {platform.python_version()}")
@@ -469,7 +521,8 @@ def main() -> None:
         fail(f"Unsupported operating system: {platform.system()}")
 
     if not args.no_completion and shell != "none":
-        install_completion(shell, system)
+        for name in shells:
+            install_completion(name, system)
 
     if args.engines:
         install_engines(system, args.engines)
@@ -477,7 +530,7 @@ def main() -> None:
     print()
     success("scanrunner installation completed")
     if shell in {"zsh", "bash", "fish"}:
-        print(f"    Reload your shell: exec {shell}")
+        print("    Tab completion starts in new terminals. In this one run: exec $0")
     elif shell == "powershell":
         print("    Open a new PowerShell window.")
     print("    Verify installation: scanrunner -h")

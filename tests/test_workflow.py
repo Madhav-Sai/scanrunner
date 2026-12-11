@@ -588,6 +588,39 @@ class NxcTests(unittest.TestCase):
         self.assertEqual(command[-4:], ["-u", "", "-p", ""])
 
 
+class NxcSigningListTests(unittest.TestCase):
+    def run_smb(self, queries):
+        lines = NXC_OUTPUT.splitlines(keepends=True)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(sr.subprocess, "Popen") as popen, \
+             mock.patch("builtins.print") as printed:
+            popen.return_value.stdout = iter(lines)
+            popen.return_value.returncode = 0
+            sr.run_nxc("nxc", "smb", "alive.txt", ["10.0.0.5", "10.0.0.9", "10.0.0.77"],
+                       [], queries, tmp)
+            files = {name: Path(tmp, name).read_text(encoding="utf-8")
+                     for name in os.listdir(tmp) if "-signing-" in name}
+        text = sr.strip_ansi("\n".join(" ".join(map(str, call.args))
+                                         for call in printed.call_args_list))
+        return files, text
+
+    def test_signing_query_groups_hosts_and_saves_ip_lists(self):
+        files, text = self.run_smb(["smb-signing"])
+        relay = [v for k, v in files.items() if "-signing-false-" in k]
+        signed = [v for k, v in files.items() if "-signing-true-" in k]
+        self.assertEqual(relay, ["10.0.0.9\n"])
+        self.assertEqual(signed, ["10.0.0.5\n"])
+        self.assertIn("relay targets: 1", text)
+        self.assertRegex(text, r"10\.0\.0\.9\s+WS01\s+Windows 10 Build 19041 x64")
+        self.assertRegex(text, r"10\.0\.0\.5\s+DC01\s+Windows Server 2019")
+        self.assertIn("NO SIGNING RESULT (no SMB answer): 1", text)
+
+    def test_no_signing_lists_without_the_query(self):
+        files, text = self.run_smb(["os"])
+        self.assertEqual(files, {})
+        self.assertNotIn("SMB SIGNING", text)
+
+
 class NmapCommandTests(unittest.TestCase):
     def test_ipv6_targets_get_dash_6_once(self):
         for target, extra, expected in (("fd77::11", [], 1), ("fd77::/120", [], 1),

@@ -431,6 +431,25 @@ class PowerShellCompletionInstallTests(unittest.TestCase):
         self.assertEqual(declared - set(installer.OPTIONS), set())
 
 
+class CompletionShellTests(unittest.TestCase):
+    """Kali terminals run zsh even when $SHELL (login or sudo) says bash."""
+
+    def test_auto_installs_for_every_installed_shell(self):
+        with mock.patch.dict(installer.os.environ, {"SHELL": "/bin/bash"}), \
+             mock.patch.object(installer.shutil, "which",
+                               side_effect=lambda name: f"/usr/bin/{name}" if name in {"bash", "zsh"} else None):
+            self.assertEqual(installer.completion_shells("linux", "auto"), ["bash", "zsh"])
+
+    def test_explicit_shell_is_the_only_one(self):
+        self.assertEqual(installer.completion_shells("linux", "zsh"), ["zsh"])
+        self.assertEqual(installer.completion_shells("windows", "auto"), ["powershell"])
+
+    def test_bash_completes_after_the_last_comma(self):
+        script = installer.bash_completion()
+        self.assertIn('compgen -P "$done"', script)
+        self.assertIn("_values -s ,", installer.zsh_completion())
+
+
 class EngineInstallTests(unittest.TestCase):
     """install.py --engines: one apt/brew call per missing engine, never for installed ones."""
 

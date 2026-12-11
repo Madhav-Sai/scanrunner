@@ -539,6 +539,11 @@ SMBv1 enabled, signing disabled, RDP without NLA, and successful null auth
 are highlighted in red as findings; their safe counterparts in green.
 Focused table fields: os, hostname, smbv1, smb-signing, null-auth, rdp-nla, all.
 
+SMB signing: --nxc-query smb-signing also lists hosts grouped by signing
+(False = relay targets, True, no answer) with IP, hostname and OS, and saves
+nxc-smb-signing-false-<time>.txt / -true-<time>.txt IP lists.
+  scanrunner -f alive.txt -nxc smb --nxc-query hostname,os,smb-signing
+
 CIDR targets are listed per responding host. Hostname targets are matched to
 their resolved IP, so each host appears once.
 
@@ -801,7 +806,11 @@ def completion_script(shell):
     case "$prev" in
         --profile|--template|--preset) COMPREPLY=( $(compgen -W "{profiles}" -- "$cur") ); return ;;
         -nxc|--nxc|--nxc-native-help) COMPREPLY=( $(compgen -W "{protocols}" -- "$cur") ); return ;;
-        --nxc-query) COMPREPLY=( $(compgen -W "{queries}" -- "$cur") ); return ;;
+        --nxc-query)
+            local done="" part="$cur"
+            [[ "$cur" == *,* ]] && done="${{cur%,*}}," && part="${{cur##*,}}"
+            COMPREPLY=( $(compgen -P "$done" -W "{queries}" -- "$part") )
+            compopt -o nospace 2>/dev/null; return ;;
         -f|--file|--exclude-file|--scope-file|--metadata-csv) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
         -o|--output|--status|--diff) COMPREPLY=( $(compgen -d -- "$cur") ); return ;;
     esac
@@ -820,7 +829,7 @@ _scanrunner() {{
     '--template[template]:template:({profiles})' \\
     '--preset[preset]:preset:({profiles})' \\
     '(-nxc --nxc)'{{-nxc,--nxc}}'[NetExec protocol]:protocol:({protocols})' \\
-    '--nxc-query[NXC result fields]:query:({queries})' \\
+    '--nxc-query[NXC result fields, comma separated]:query:_values -s , query {queries}' \\
     '(-ok --skip-no-ping)'{{-ok,--skip-no-ping}}'[auto-skip wrapper ping failures]' \\
     '(-o --output)'{{-o,--output}}'[output directory]:directory:_directories' \\
     '--status[summarise an output folder]:directory:_directories' \\
@@ -1526,6 +1535,52 @@ def print_nxc_table(rows, columns, protocol=None):
               c(C.DIM, "  (red = finding, green = safe)"))
 
 
+def print_nxc_signing_lists(rows, output_dir, protocol, timestamp):
+    """Group hosts by SMB signing: not required (relay targets), required, no answer.
+
+    Prints each group with IP, hostname and OS, and saves the IPs of the first
+    two groups one per line, ready for ntlmrelayx -tf. Returns the saved paths.
+    """
+    groups = {"false": [], "true": [], "": []}
+    for row in rows:
+        value = str(row.get("smb_signing", "")).strip().lower()
+        groups[value if value in groups else ""].append(row)
+
+    sections = (
+        ("false", C.RED + C.BOLD, "SMB SIGNING NOT REQUIRED (signing:False) — relay targets"),
+        ("true", C.GREEN + C.BOLD, "SMB SIGNING REQUIRED (signing:True)"),
+        ("", C.DIM, "NO SIGNING RESULT (no SMB answer)"),
+    )
+    width = {field: max([len(title)] + [len(str(row.get(field, "")) or "-") for row in rows])
+             for field, title in (("target", "IP"), ("hostname", "HOSTNAME"))}
+    print()
+    for key, color, title in sections:
+        hosts = groups[key]
+        print(c(color, f"  {title}: {len(hosts)}"))
+        if not hosts:
+            continue
+        if key == "":
+            print(c(C.DIM, "    " + ", ".join(row["target"] for row in hosts)))
+            continue
+        print(c(C.BOLD, "    " + "IP".ljust(width["target"]) + "  "
+                + "HOSTNAME".ljust(width["hostname"]) + "  OS"))
+        for row in hosts:
+            print("    " + c(C.CYAN, row["target"].ljust(width["target"])) + "  "
+                  + (row.get("hostname") or "-").ljust(width["hostname"]) + "  "
+                  + c(C.YELLOW, row.get("os") or "-"))
+
+    saved = []
+    for key in ("false", "true"):
+        if not groups[key]:
+            continue
+        path = os.path.join(output_dir,
+                            f"nxc-{sanitize_filename(protocol)}-signing-{key}-{timestamp}.txt")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("".join(row["target"] + "\n" for row in groups[key]))
+        saved.append(path)
+    return saved
+
+
 def uses_anonymous_nxc_credentials(options):
     """Return whether NXC was explicitly invoked with empty user and password values."""
     values = {}
@@ -1604,8 +1659,15 @@ def run_nxc(binary, protocol, target_source, targets, nxc_extra, queries, output
     with open(json_path, "w", encoding="utf-8") as file:
         json.dump([{field: row.get(field, "") for field in fieldnames} for row in rows], file, indent=2)
 
+    signing_files = []
+    if protocol.lower() == "smb" and "smb_signing" in fieldnames:
+        signing_files = print_nxc_signing_lists(rows, output_dir, protocol, timestamp)
+
     print(c(C.GREEN, f"  [+] Saved NXC output: {raw_path}"))
     print(c(C.GREEN, f"  [+] Saved table data: {csv_path}, {json_path}"))
+    for path in signing_files:
+        label = "Relay targets (signing:False)" if "-signing-false-" in path else "Signing required (signing:True)"
+        print(c(C.GREEN, f"  [+] {label}: {path}"))
     if process.returncode != 0:
         print(c(C.RED, f"  [!] NetExec exited with status {process.returncode}. See raw output above."))
     return process.returncode == 0
